@@ -2,6 +2,8 @@ import gc
 import io
 import json
 from pathlib import Path
+from typing import BinaryIO, Union
+
 import numpy as np
 import onnxruntime as ort
 from PIL import Image, ImageOps
@@ -13,6 +15,7 @@ ONNX_PATH = BASE_DIR / "models" / "efficientnet_b0_oral.onnx"
 META_PATH = BASE_DIR / "models" / "model_meta.json"
 
 CONFIDENCE_THRESHOLD = 0.60
+_CACHED_CLASSIFIER: "DentalClassifier | None" = None
 
 
 def softmax_1d(logits: np.ndarray) -> np.ndarray:
@@ -23,15 +26,24 @@ def softmax_1d(logits: np.ndarray) -> np.ndarray:
 
 class DentalClassifier:
     def __init__(self, model_path: Path = ONNX_PATH, meta_path: Path = META_PATH):
+        model_path = Path(model_path)
+        meta_path = Path(meta_path)
+
         with open(meta_path, "r", encoding="utf-8") as f:
             meta = json.load(f)
 
         self.img_size = int(meta.get("img_size", 224))
-        self.mean = np.array(meta.get("mean", [0.485, 0.456, 0.406]), dtype=np.float32).reshape(3, 1, 1)
-        self.std = np.array(meta.get("std", [0.229, 0.224, 0.225]), dtype=np.float32).reshape(3, 1, 1)
+        self.mean = np.array(
+            meta.get("mean", [0.485, 0.456, 0.406]), dtype=np.float32
+        ).reshape(3, 1, 1)
+        self.std = np.array(
+            meta.get("std", [0.229, 0.224, 0.225]), dtype=np.float32
+        ).reshape(3, 1, 1)
 
         raw_map = meta["idx_to_label"]
-        sorted_items = sorted(((int(k), v) for k, v in raw_map.items()), key=lambda x: x[0])
+        sorted_items = sorted(
+            ((int(k), v) for k, v in raw_map.items()), key=lambda x: x[0]
+        )
         self.idx_to_label = {idx: name for idx, name in sorted_items}
 
         sess_options = ort.SessionOptions()
@@ -49,7 +61,9 @@ class DentalClassifier:
     def _preprocess(self, image_bytes: bytes) -> np.ndarray:
         with Image.open(io.BytesIO(image_bytes)) as img:
             rgb_img = ImageOps.exif_transpose(img).convert("RGB")
-            resized = rgb_img.resize((self.img_size, self.img_size), Image.Resampling.BILINEAR)
+            resized = rgb_img.resize(
+                (self.img_size, self.img_size), Image.Resampling.BILINEAR
+            )
 
         # Convert HWC uint8 [0..255] -> CHW float32 [0.0..1.0] -> normalize
         arr = np.asarray(resized, dtype=np.float32) / 255.0
@@ -58,8 +72,13 @@ class DentalClassifier:
         return np.expand_dims(normalized.astype(np.float32), axis=0)
 
     def predict_bytes(self, image_bytes: bytes) -> dict:
+        if not image_bytes:
+            raise ValueError("Uploaded image data is empty.")
+
         input_tensor = self._preprocess(image_bytes)
-        logits = self.session.run([self.output_name], {self.input_name: input_tensor})[0][0]
+        logits = self.session.run(
+            [self.output_name], {self.input_name: input_tensor}
+        )[0][0]
         probs = softmax_1d(logits)
 
         ranked_indices = np.argsort(-probs)
@@ -94,3 +113,35 @@ class DentalClassifier:
             "preventive_tips": get_tips_for_label(top_class),
             "disclaimer": DISCLAIMER,
         }
+
+
+def get_classifier(
+    model_path: Path = ONNX_PATH, meta_path: Path = META_PATH
+) -> DentalClassifier:
+    global _CACHED_CLASSIFIER
+    if (
+        _CACHED_CLASSIFIER is None
+        or Path(model_path) != ONNX_PATH
+        or Path(meta_path) != META_PATH
+    ):
+        classifier = DentalClassifier(model_path=model_path, meta_path=meta_path)
+        if Path(model_path) == ONNX_PATH and Path(meta_path) == META_PATH:
+            _CACHED_CLASSIFIER = classifier
+        return classifier
+    return _CACHED_CLASSIFIER
+
+
+def predict_image(
+    image_input: Union[bytes, bytearray, BinaryIO],
+    model_path: Path = ONNX_PATH,
+    meta_path: Path = META_PATH,
+) -> dict:
+    if isinstance(image_input, (bytes, bytearray)):
+        raw_bytes = bytes(image_input)
+    else:
+        if hasattr(image_input, "seek"):
+            image_input.seek(0)
+        raw_bytes = image_input.read()
+
+    classifier = get_classifier(model_path=model_path, meta_path=meta_path)
+    return classifier.predict_bytes(raw_bytes)
