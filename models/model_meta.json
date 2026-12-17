@@ -1,0 +1,22 @@
+{
+  "model_arch": "efficientnet_b0",
+  "img_size": 224,
+  "mean": [
+    0.485,
+    0.456,
+    0.406
+  ],
+  "std": [
+    0.229,
+    0.224,
+    0.225
+  ],
+  "idx_to_label": {
+    "0": "Calculus",
+    "1": "Hypodontia",
+    "2": "Mouth ulcer",
+    "3": "Normal",
+    "4": "caries",
+    "5": "tooth discoloration"
+  }
+}
